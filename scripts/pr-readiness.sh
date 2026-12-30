@@ -17,9 +17,11 @@
 #
 # A pull request is ready only when all six hold:
 #   ci             the project's own check (the `check` command in .loop.toml) ran on the head
-#                  commit, and every check run concluded successfully; a run that is still
-#                  queued, or concluded neutral, skipped or cancelled, is not a success, and a
-#                  commit CI never ran has none however green an unrelated run looks
+#                  commit, and the latest run of every check concluded successfully, as the
+#                  ruleset judges it: an earlier run of the same check from the same app is
+#                  superseded, and the reason counts it. A latest run that is still queued, or
+#                  concluded neutral, skipped or cancelled, is not a success, and a commit CI
+#                  never ran has none however green an unrelated run looks
 #   conversations  no review conversation (threaded review comment) is unresolved
 #   changes        no review is outstanding as changes requested
 #   review         the commit status named by review_context in .loop.toml is success on the
@@ -92,24 +94,33 @@ subject_ticket() {
 
 # -- The six criteria. Each reads the PR_* facts and prints one <verdict><TAB><reason> line. --
 
-# ci: the project's own check ran on the head commit and every check run concluded successfully.
+# ci: the project's own check ran on the head commit and the latest run of every check concluded
+# successfully. An earlier run of a check is superseded, as GitHub's ruleset has it: a label event
+# the workflow rejected (0020) leaves a failed run that no re-run can clear. The latest is the one
+# with the highest id, whatever order the runs are listed in, and two apps' checks of one name are
+# two checks.
 # Requiring the project's check by name is the point: a green unrelated run, with the real gate
 # never scheduled, is the failure this criterion exists to catch. The check command is compared
 # as the file it names - `./check.sh` and `Check (check.sh)` are the same gate, and the job name
 # a workflow reports is the one the ruleset requires.
 crit_ci() {
-  local dump kind name expected total=0 runs=0 project=0 bad=""
+  local dump kind id app name expected total=0 runs=0 latest=0 project=0 bad="" said seen=$'\n'
   expected="$("$CONFIG" check)"
   expected="${expected%% *}"
   expected="${expected#./}"
   dump="$(gh api "repos/{owner}/{repo}/commits/$PR_SHA/check-runs?per_page=100" \
-    --jq '"total\t" + (.total_count|tostring), (.check_runs[] | "run\t" + .name + "\t" + .status + "\t" + (.conclusion // ""))' \
+    --jq '"total\t" + (.total_count|tostring), (.check_runs[] | "run\t" + (.id|tostring) + "\t" + (.app.id|tostring) + "\t" + .name + "\t" + .status + "\t" + (.conclusion // ""))' \
     2>/dev/null)" || { tsv fail "check runs on ${PR_SHA:0:7} could not be read"; return; }
-  while IFS=$'\t' read -r kind name a b; do
+  dump="$(printf '%s\n' "$dump" | sort -t $'\t' -k2,2nr)"
+  while IFS=$'\t' read -r kind id app name a b; do
     case "$kind" in
-      total) total="$name" ;;
+      total) total="$id" ;;
       run)
         runs=$((runs + 1))
+        # The runs come latest first, so a check already seen is an earlier run of it.
+        case "$seen" in *$'\n'"$app $name"$'\n'*) continue ;; esac
+        seen="$seen$app $name"$'\n'
+        latest=$((latest + 1))
         case "$name" in *"$expected"*) project=1 ;; esac
         if [ "$a" != completed ] || [ "$b" != success ]; then
           if [ -z "$bad" ]; then bad="$name: $a${b:+, $b}"; fi
@@ -124,8 +135,10 @@ crit_ci() {
   if [ "$project" = 0 ]; then
     tsv fail "$expected never ran on ${PR_SHA:0:7}"; return
   fi
-  if [ -n "$bad" ]; then tsv fail "$bad"; return; fi
-  tsv pass "$runs check run(s) concluded successfully, including $expected"
+  said=""
+  if [ "$runs" -gt "$latest" ]; then said="; $((runs - latest)) earlier run(s) superseded"; fi
+  if [ -n "$bad" ]; then tsv fail "$bad$said"; return; fi
+  tsv pass "$latest check run(s) concluded successfully, including $expected$said"
 }
 
 # conversations: every review conversation is resolved. The pull request's own node carries
@@ -380,13 +393,21 @@ case "$1 $2" in
     ;;
   "api repos/{owner}/{repo}/commits/$sha/check-runs?per_page=100")
     case "$SCENARIO" in
-      ci-failed) printf 'total\t1\nrun\tCheck (check.sh)\tcompleted\tfailure\n' ;;
-      ci-queued) printf 'total\t1\nrun\tCheck (check.sh)\tin_progress\t\n' ;;
+      ci-failed) printf 'total\t1\nrun\t501\t15368\tCheck (check.sh)\tcompleted\tfailure\n' ;;
+      ci-queued) printf 'total\t1\nrun\t501\t15368\tCheck (check.sh)\tin_progress\t\n' ;;
       ci-missing) printf 'total\t0\n' ;;
-      ci-paged) printf 'total\t2\nrun\tCheck (check.sh)\tcompleted\tsuccess\n' ;;
+      ci-paged) printf 'total\t2\nrun\t501\t15368\tCheck (check.sh)\tcompleted\tsuccess\n' ;;
       # A green run that is not the project's check: the real gate never ran.
-      ci-unrelated) printf 'total\t1\nrun\tLint\tcompleted\tsuccess\n' ;;
-      *) printf 'total\t1\nrun\tCheck (check.sh)\tcompleted\tsuccess\n' ;;
+      ci-unrelated) printf 'total\t1\nrun\t501\t15368\tLint\tcompleted\tsuccess\n' ;;
+      # A run of the check a later one superseded, listed after it and before it; and what is not
+      # superseded: a later failure, a later run still going, another check, another app's check.
+      ci-superseded) printf 'total\t2\nrun\t502\t15368\tCheck (check.sh)\tcompleted\tsuccess\nrun\t99\t15368\tCheck (check.sh)\tcompleted\tfailure\n' ;;
+      ci-superseded-first) printf 'total\t2\nrun\t99\t15368\tCheck (check.sh)\tcompleted\tfailure\nrun\t502\t15368\tCheck (check.sh)\tcompleted\tsuccess\n' ;;
+      ci-failed-later) printf 'total\t2\nrun\t99\t15368\tCheck (check.sh)\tcompleted\tsuccess\nrun\t502\t15368\tCheck (check.sh)\tcompleted\tfailure\n' ;;
+      ci-queued-later) printf 'total\t2\nrun\t99\t15368\tCheck (check.sh)\tcompleted\tsuccess\nrun\t502\t15368\tCheck (check.sh)\tqueued\t\n' ;;
+      ci-other-failed) printf 'total\t2\nrun\t502\t15368\tCheck (check.sh)\tcompleted\tsuccess\nrun\t99\t15368\tLint\tcompleted\tfailure\n' ;;
+      ci-other-app) printf 'total\t2\nrun\t502\t15368\tCheck (check.sh)\tcompleted\tsuccess\nrun\t99\t777\tCheck (check.sh)\tcompleted\tfailure\n' ;;
+      *) printf 'total\t1\nrun\t501\t15368\tCheck (check.sh)\tcompleted\tsuccess\n' ;;
     esac
     ;;
   "api repos/{owner}/{repo}/commits/$sha/status")
@@ -513,12 +534,25 @@ EOF
   rc=0; "$me" --pr 12a >/dev/null 2>&1 || rc=$?
   [ "$rc" = 2 ] || { echo "self-test: --pr with a non-number should be a usage error (rc $rc)"; exit 1; }
 
+  # An earlier run of a check is superseded by its latest, in whichever order they are listed.
+  for SCENARIO in ci-superseded ci-superseded-first; do
+    out="$("$me")" || { echo "self-test[$SCENARIO]: the report should exit 0:"; echo "$out"; exit 1; }
+    printf '%s\n' "$out" | grep -q '^  verdict        ready' \
+      || { echo "self-test[$SCENARIO]: a superseded failure should not hold the pull request:"; echo "$out"; exit 1; }
+    printf '%s\n' "$out" | grep -q '1 check run(s) concluded successfully, including check.sh; 1 earlier run(s) superseded' \
+      || { echo "self-test[$SCENARIO]: the ci fact should count the superseded run:"; echo "$out"; exit 1; }
+  done
+
   # Each criterion fails alone, and a not-ready pull request is never listed.
   assert_case ci-failed ci || failed=1
   assert_case ci-queued ci || failed=1
   assert_case ci-missing ci || failed=1
   assert_case ci-paged ci || failed=1
   assert_case ci-unrelated ci || failed=1
+  assert_case ci-failed-later ci || failed=1
+  assert_case ci-queued-later ci || failed=1
+  assert_case ci-other-failed ci || failed=1
+  assert_case ci-other-app ci || failed=1
   assert_case threads conversations || failed=1
   assert_case threads-many conversations || failed=1
   assert_case decision changes || failed=1

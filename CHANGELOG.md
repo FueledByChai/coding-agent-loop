@@ -3,6 +3,22 @@
 What shipped, by release: the commits that carry a ticket id between two tags, with the
 ticket text read from Beads (scripts/release-notes.sh --archive).
 
+## v0.23.1 — 2026-12-29 (v0.23.0..HEAD)
+
+### gates (LK)
+
+- **LK-g2l** pr-readiness's ci fact counts a check run a later run of the same check has superseded — 2026-12-29 · df9cafd (pr-readiness judges each check by its latest run on the head)
+
+### gates (LK): archived tickets
+
+#### LK-g2l pr-readiness's ci fact counts a check run a later run of the same check has superseded — 2026-12-29 · df9cafd
+
+crit_ci lists every check run on the head and fails if any did not conclude success. A project whose workflow rejects a label event that is not ci:run (0020) therefore keeps a failed run on every pull request opened with needs-review, and the fact stays failed after the ci:run run passes, although GitHub's ruleset judges the latest run of the check and calls the merge state clean. A re-run cannot clear it: it replays the original event. The owner of a consuming project has had to waive such a run on each pull request that touches a review path.
+
+Intent: the ci fact judges, for each check name, its latest run on the head, as the ruleset does, and says how many earlier runs were superseded. A check whose latest run is queued, failed, cancelled, skipped or neutral still fails, whatever an earlier one concluded. The workflow stays as 0020 has it: it fails an unrelated label event rather than skipping it.
+
+**Done when:** Done when scripts/pr-readiness.sh --self-test proves: an earlier failed run of a check with a later success passes and the reason counts it as superseded, whichever order the API lists them in; an earlier success with a later failure, or a later queued run, fails; a failed run of another check still fails; and the existing ci cases hold. The header describes the rule. ./check.sh passes.
+
 ## v0.23.0 — 2026-10-27 (v0.22.0..HEAD)
 
 ### scripts (LK)

@@ -21,8 +21,9 @@
 #                  the same workflow, for the same event, has superseded, which the reason
 #                  counts. A run that is still queued, or concluded neutral, skipped or
 #                  cancelled, is not a success, and a commit CI never ran has none however green
-#                  an unrelated run looks. A workflow run that has not completed fails it too,
-#                  check runs or none, unless a newer run of its workflow and event has some
+#                  an unrelated run looks. A workflow run that has not completed, or that
+#                  waits for an approval, fails it too, check runs or none, unless a newer run of
+#                  its workflow and event has some
 #   conversations  no review conversation (threaded review comment) is unresolved
 #   changes        no review is outstanding as changes requested
 #   review         the commit status named by review_context in .loop.toml is success on the
@@ -102,11 +103,13 @@ subject_ticket() {
 # in a newer suite. A run's own id does not say which is newer: a re-run takes a new id and stays in
 # its old suite. Two runs of one suite, two workflows, two events and two apps never supersede each
 # other, which is stricter than GitHub.
-# A workflow run held by a concurrency group or an approval has no check run yet, so the workflow
-# runs are judged too: one that has not completed fails, naming its status, whether or not its suite
-# has check runs and whether or not its workflow has run here before, unless a newer suite of its
-# workflow and event has a check run. One that completed with no check run is not judged: it
-# supersedes nothing, and what an older suite concluded stands.
+# A workflow run held by a concurrency group, or one from a fork that waits for a maintainer's
+# approval, has no check run, so the workflow runs are judged too. One that has not completed fails,
+# naming its status, and so does one GitHub calls completed with the conclusion action_required,
+# which is how it reports the approval; whether or not its suite has check runs and whether or not
+# its workflow has run here before, unless a newer suite of its workflow and event has a check run.
+# Any other run that completed with no check run is not judged: it supersedes nothing, and what an
+# older suite concluded stands.
 # Requiring the project's check by name is the point: a green unrelated run, with the real gate
 # never scheduled, is the failure this criterion exists to catch. The check command is compared
 # as the file it names - `./check.sh` and `Check (check.sh)` are the same gate, and the job name
@@ -173,9 +176,10 @@ suites = {run["check_suite"]["id"] for run in runs}
 for w in started:
     suite = w["check_suite_id"]
     newer = any(s > suite and workflow.get(s) == workflow[suite] for s in suites)
-    if w["status"] != "completed" and not newer:
-        say("fail", "workflow run %d (%s, %s) has not completed: %s%s"
-            % (w["id"], w["name"], w["event"], w["status"], said))
+    held = w["conclusion"] if w["conclusion"] == "action_required" else w["status"]
+    if held != "completed" and not newer:
+        say("fail", "workflow run %d (%s, %s) has not run to its end: %s%s"
+            % (w["id"], w["name"], w["event"], held, said))
 say("pass", "%d check run(s) concluded successfully, including %s%s" % (len(judged), expected, said))
 ' "$expected" "${PR_SHA:0:7}" 2>/dev/null || tsv fail "check runs on ${PR_SHA:0:7} could not be read"
 }
@@ -472,7 +476,7 @@ print(json.dumps({"total_count": len(runs) + int(sys.argv[1]), "check_runs": run
     ;;
   "api repos/{owner}/{repo}/actions/runs?head_sha=$sha&per_page=100")
     [ "$SCENARIO" = ci-workflows-unreadable ] && exit 1
-    # <suite> <workflow> <event> <status>, as listed; the four completed ones are always there.
+    # <suite> <workflow> <event> <status, or completed/<conclusion>>, as listed; the four completed ones are always there.
     rows=$'20 70 pull_request completed\n9 70 pull_request completed\n8 71 pull_request completed\n7 70 workflow_dispatch completed'
     case "$SCENARIO" in
       # Started, with no check run yet: a newer run of the judged suite's workflow and event, one of
@@ -483,8 +487,12 @@ print(json.dumps({"total_count": len(runs) + int(sys.argv[1]), "check_runs": run
       ci-run-other-event) rows=$'10 70 push queued\n'"$rows" ;;
       # The judged suite itself, whose next job has no check run yet.
       ci-run-unfinished) rows="${rows/completed/in_progress}" ;;
+      # Waiting for a maintainer to approve a run from a fork, which GitHub calls completed.
+      ci-run-approval) rows=$'30 70 pull_request completed/action_required\n'"$rows" ;;
+      # A newer run that completed with no check run excuses no older one that is still held.
+      ci-run-held-behind) rows=$'40 70 pull_request completed/cancelled\n30 70 pull_request waiting\n'"$rows" ;;
       # What holds nothing: a completed run with no check run, and a run a newer suite superseded.
-      ci-run-completed) rows=$'30 70 pull_request completed\n'"$rows" ;;
+      ci-run-completed) rows=$'30 70 pull_request completed/cancelled\n'"$rows" ;;
       ci-run-older) rows="$rows"$'\n10 70 pull_request waiting' ;;
     esac
     more=0; [ "$SCENARIO" = ci-workflows-paged ] && more=1
@@ -493,8 +501,10 @@ import json, sys
 runs = []
 for line in sys.stdin.read().splitlines():
     suite, workflow, event, status = line.split(" ")
+    status, _, conclusion = status.partition("/")
     runs.append({"id": 9000 + int(suite), "name": "CI", "check_suite_id": int(suite),
-                 "workflow_id": int(workflow), "event": event, "status": status})
+                 "workflow_id": int(workflow), "event": event, "status": status,
+                 "conclusion": conclusion or ("success" if status == "completed" else None)})
 print(json.dumps({"total_count": len(runs) + int(sys.argv[1]), "workflow_runs": runs}))' "$more"
     ;;
   "api repos/{owner}/{repo}/commits/$sha/status")
@@ -641,7 +651,7 @@ EOF
   # One that has not completed names its status.
   export SCENARIO=ci-run-waiting
   out="$("$me")" || { echo "self-test[$SCENARIO]: the report should exit 0:"; echo "$out"; exit 1; }
-  printf '%s\n' "$out" | grep -q 'workflow run 9030 (CI, pull_request) has not completed: waiting' \
+  printf '%s\n' "$out" | grep -q 'workflow run 9030 (CI, pull_request) has not run to its end: waiting' \
     || { echo "self-test[$SCENARIO]: the ci fact should name the run and its status:"; echo "$out"; exit 1; }
 
   # Each criterion fails alone, and a not-ready pull request is never listed.
@@ -668,6 +678,8 @@ EOF
   assert_case ci-run-other-workflow ci || failed=1
   assert_case ci-run-other-event ci || failed=1
   assert_case ci-run-unfinished ci || failed=1
+  assert_case ci-run-approval ci || failed=1
+  assert_case ci-run-held-behind ci || failed=1
   assert_case threads conversations || failed=1
   assert_case threads-many conversations || failed=1
   assert_case decision changes || failed=1

@@ -17,11 +17,11 @@
 #
 # A pull request is ready only when all six hold:
 #   ci             the project's own check (the `check` command in .loop.toml) ran on the head
-#                  commit, and the latest run of every check concluded successfully, as the
-#                  ruleset judges it: an earlier run of the same check from the same app is
-#                  superseded, and the reason counts it. A latest run that is still queued, or
-#                  concluded neutral, skipped or cancelled, is not a success, and a commit CI
-#                  never ran has none however green an unrelated run looks
+#                  commit, and every check run concluded successfully but those a newer run of
+#                  the same workflow, for the same event, has superseded, which the reason
+#                  counts. A run that is still queued, or concluded neutral, skipped or
+#                  cancelled, is not a success, and a commit CI never ran has none however green
+#                  an unrelated run looks
 #   conversations  no review conversation (threaded review comment) is unresolved
 #   changes        no review is outstanding as changes requested
 #   review         the commit status named by review_context in .loop.toml is success on the
@@ -38,7 +38,7 @@
 # not a second check: it exits 0 even when nothing is ready (--ready is how the owner sees what
 # is), and only fails when the queue itself cannot be read or a named pull request does not
 # exist. Needs `gh` authenticated for this repository, `bd` with this repository's database,
-# and python3 for the ticket JSON.
+# and python3 for the JSON.
 set -euo pipefail
 SCRIPT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT="${LOOP_ROOT:-$SCRIPT_ROOT}"
@@ -94,51 +94,76 @@ subject_ticket() {
 
 # -- The six criteria. Each reads the PR_* facts and prints one <verdict><TAB><reason> line. --
 
-# ci: the project's own check ran on the head commit and the latest run of every check concluded
-# successfully. An earlier run of a check is superseded, as GitHub's ruleset has it: a label event
-# the workflow rejected (0020) leaves a failed run that no re-run can clear. The latest is the one
-# with the highest id, whatever order the runs are listed in, and two apps' checks of one name are
-# two checks.
+# ci: the project's own check ran on the head commit and every check run concluded successfully,
+# apart from the superseded ones: a label event the workflow rejected (0020) leaves a failed run
+# that no re-run can clear. GitHub's required checks read only the latest check suite of each
+# workflow, so a run is superseded when the same workflow, for the same event, ran the same check
+# in a newer suite. A run's own id does not say which is newer: a re-run takes a new id and stays in
+# its old suite. Two runs of one suite, two workflows, two events and two apps never supersede each
+# other, which is stricter than GitHub and hides nothing.
 # Requiring the project's check by name is the point: a green unrelated run, with the real gate
 # never scheduled, is the failure this criterion exists to catch. The check command is compared
 # as the file it names - `./check.sh` and `Check (check.sh)` are the same gate, and the job name
 # a workflow reports is the one the ruleset requires.
 crit_ci() {
-  local dump kind id app name expected total=0 runs=0 latest=0 project=0 bad="" said seen=$'\n'
+  local expected checks workflows
   expected="$("$CONFIG" check)"
   expected="${expected%% *}"
   expected="${expected#./}"
-  dump="$(gh api "repos/{owner}/{repo}/commits/$PR_SHA/check-runs?per_page=100" \
-    --jq '"total\t" + (.total_count|tostring), (.check_runs[] | "run\t" + (.id|tostring) + "\t" + (.app.id|tostring) + "\t" + .name + "\t" + .status + "\t" + (.conclusion // ""))' \
-    2>/dev/null)" || { tsv fail "check runs on ${PR_SHA:0:7} could not be read"; return; }
-  dump="$(printf '%s\n' "$dump" | sort -t $'\t' -k2,2nr)"
-  while IFS=$'\t' read -r kind id app name a b; do
-    case "$kind" in
-      total) total="$id" ;;
-      run)
-        runs=$((runs + 1))
-        # The runs come latest first, so a check already seen is an earlier run of it.
-        case "$seen" in *$'\n'"$app $name"$'\n'*) continue ;; esac
-        seen="$seen$app $name"$'\n'
-        latest=$((latest + 1))
-        case "$name" in *"$expected"*) project=1 ;; esac
-        if [ "$a" != completed ] || [ "$b" != success ]; then
-          if [ -z "$bad" ]; then bad="$name: $a${b:+, $b}"; fi
-        fi
-        ;;
-    esac
-  done <<< "$dump"
-  if [ "$runs" = 0 ]; then tsv fail "no check runs on ${PR_SHA:0:7}"; return; fi
-  if [ "$total" -gt "$runs" ]; then
-    tsv fail "$total check runs exceed one page ($runs read); raise the page size"; return
-  fi
-  if [ "$project" = 0 ]; then
-    tsv fail "$expected never ran on ${PR_SHA:0:7}"; return
-  fi
-  said=""
-  if [ "$runs" -gt "$latest" ]; then said="; $((runs - latest)) earlier run(s) superseded"; fi
-  if [ -n "$bad" ]; then tsv fail "$bad$said"; return; fi
-  tsv pass "$latest check run(s) concluded successfully, including $expected$said"
+  checks="$(gh api "repos/{owner}/{repo}/commits/$PR_SHA/check-runs?per_page=100" 2>/dev/null)" \
+    || { tsv fail "check runs on ${PR_SHA:0:7} could not be read"; return; }
+  workflows="$(gh api "repos/{owner}/{repo}/actions/runs?head_sha=$PR_SHA&per_page=100" 2>/dev/null)" \
+    || { tsv fail "workflow runs on ${PR_SHA:0:7} could not be read"; return; }
+  # On standard input: the answers can be longer than an argument or a variable may be.
+  printf '%s\n%s\n' "$checks" "$workflows" | python3 -c '
+import json, sys
+
+expected, sha = sys.argv[1:]
+text, answers = sys.stdin.read().lstrip(), []
+while text:
+    answer, end = json.JSONDecoder().raw_decode(text)
+    answers.append(answer)
+    text = text[end:].lstrip()
+checks, workflows = answers
+
+
+def say(verdict, reason):
+    print(verdict + "\t" + " ".join(reason.split()))
+    sys.exit(0)
+
+
+def listed(answer, key):
+    rows = answer[key]
+    if answer["total_count"] > len(rows):
+        say("fail", "%d %s exceed one page (%d read); raise the page size"
+            % (answer["total_count"], key.replace("_", " "), len(rows)))
+    return rows
+
+
+runs = listed(checks, "check_runs")
+if not runs:
+    say("fail", "no check runs on " + sha)
+workflow = {w["check_suite_id"]: (w["workflow_id"], w["event"]) for w in listed(workflows, "workflow_runs")}
+
+
+def check(run):
+    """What a run of a newer suite must share to supersede this one; a run of no workflow, its suite."""
+    suite = run["check_suite"]["id"]
+    return (run["app"] or {}).get("id"), workflow.get(suite, suite), run["name"]
+
+
+newest = {}
+for run in runs:
+    newest[check(run)] = max(newest.get(check(run), 0), run["check_suite"]["id"])
+judged = [run for run in runs if run["check_suite"]["id"] == newest[check(run)]]
+said = "; %d earlier run(s) superseded" % (len(runs) - len(judged)) if len(judged) < len(runs) else ""
+if not any(expected in run["name"] for run in judged):
+    say("fail", "%s never ran on %s" % (expected, sha))
+for run in judged:
+    if (run["status"], run["conclusion"]) != ("completed", "success"):
+        say("fail", run["name"] + ": " + ", ".join(filter(None, (run["status"], run["conclusion"]))) + said)
+say("pass", "%d check run(s) concluded successfully, including %s%s" % (len(judged), expected, said))
+' "$expected" "${PR_SHA:0:7}" 2>/dev/null || tsv fail "check runs on ${PR_SHA:0:7} could not be read"
 }
 
 # conversations: every review conversation is resolved. The pull request's own node carries
@@ -392,23 +417,51 @@ case "$1 $2" in
     esac
     ;;
   "api repos/{owner}/{repo}/commits/$sha/check-runs?per_page=100")
+    [ "$SCENARIO" = ci-unreadable ] && exit 1
+    [ "$SCENARIO" = ci-garbled ] && { echo '{"total_count":1}'; exit 0; }
+    # <run id> <suite> <app> <status> <conclusion, - for none> <name>, as listed.
     case "$SCENARIO" in
-      ci-failed) printf 'total\t1\nrun\t501\t15368\tCheck (check.sh)\tcompleted\tfailure\n' ;;
-      ci-queued) printf 'total\t1\nrun\t501\t15368\tCheck (check.sh)\tin_progress\t\n' ;;
-      ci-missing) printf 'total\t0\n' ;;
-      ci-paged) printf 'total\t2\nrun\t501\t15368\tCheck (check.sh)\tcompleted\tsuccess\n' ;;
+      ci-failed) rows='501 20 1 completed failure Check (check.sh)' ;;
+      ci-queued) rows='501 20 1 in_progress - Check (check.sh)' ;;
+      ci-missing) rows='' ;;
       # A green run that is not the project's check: the real gate never ran.
-      ci-unrelated) printf 'total\t1\nrun\t501\t15368\tLint\tcompleted\tsuccess\n' ;;
-      # A run of the check a later one superseded, listed after it and before it; and what is not
-      # superseded: a later failure, a later run still going, another check, another app's check.
-      ci-superseded) printf 'total\t2\nrun\t502\t15368\tCheck (check.sh)\tcompleted\tsuccess\nrun\t99\t15368\tCheck (check.sh)\tcompleted\tfailure\n' ;;
-      ci-superseded-first) printf 'total\t2\nrun\t99\t15368\tCheck (check.sh)\tcompleted\tfailure\nrun\t502\t15368\tCheck (check.sh)\tcompleted\tsuccess\n' ;;
-      ci-failed-later) printf 'total\t2\nrun\t99\t15368\tCheck (check.sh)\tcompleted\tsuccess\nrun\t502\t15368\tCheck (check.sh)\tcompleted\tfailure\n' ;;
-      ci-queued-later) printf 'total\t2\nrun\t99\t15368\tCheck (check.sh)\tcompleted\tsuccess\nrun\t502\t15368\tCheck (check.sh)\tqueued\t\n' ;;
-      ci-other-failed) printf 'total\t2\nrun\t502\t15368\tCheck (check.sh)\tcompleted\tsuccess\nrun\t99\t15368\tLint\tcompleted\tfailure\n' ;;
-      ci-other-app) printf 'total\t2\nrun\t502\t15368\tCheck (check.sh)\tcompleted\tsuccess\nrun\t99\t777\tCheck (check.sh)\tcompleted\tfailure\n' ;;
-      *) printf 'total\t1\nrun\t501\t15368\tCheck (check.sh)\tcompleted\tsuccess\n' ;;
+      ci-unrelated) rows='501 20 1 completed success Lint' ;;
+      # A run of the check that the same workflow's newer suite superseded, listed after it and
+      # before it, and re-run since, which gives it the higher id.
+      ci-superseded) rows=$'502 20 1 completed success Check (check.sh)\n99 9 1 completed failure Check (check.sh)' ;;
+      ci-superseded-first) rows=$'99 9 1 completed failure Check (check.sh)\n502 20 1 completed success Check (check.sh)' ;;
+      ci-superseded-rerun) rows=$'600 9 1 completed failure Check (check.sh)\n502 20 1 completed success Check (check.sh)' ;;
+      # What supersedes nothing: the older suite, green or re-run green; and another job of the
+      # suite, another check, another workflow, another event, another app, and a run of no workflow.
+      ci-failed-later) rows=$'99 9 1 completed success Check (check.sh)\n502 20 1 completed failure Check (check.sh)' ;;
+      ci-queued-later) rows=$'99 9 1 completed success Check (check.sh)\n502 20 1 queued - Check (check.sh)' ;;
+      ci-old-rerun) rows=$'600 9 1 completed success Check (check.sh)\n502 20 1 completed failure Check (check.sh)' ;;
+      ci-same-suite) rows=$'502 20 1 completed success Check (check.sh)\n501 20 1 completed failure Check (check.sh)' ;;
+      ci-other-check) rows=$'502 20 1 completed success Check (check.sh)\n99 9 1 completed failure Lint' ;;
+      ci-other-workflow) rows=$'502 20 1 completed success Check (check.sh)\n99 8 1 completed failure Check (check.sh)' ;;
+      ci-other-event) rows=$'502 20 1 completed success Check (check.sh)\n99 7 1 completed failure Check (check.sh)' ;;
+      ci-other-app) rows=$'502 20 1 completed success Check (check.sh)\n99 9 777 completed failure Check (check.sh)' ;;
+      ci-no-workflow) rows=$'502 6 1 completed success Check (check.sh)\n99 5 1 completed failure Check (check.sh)' ;;
+      *) rows='501 20 1 completed success Check (check.sh)' ;;
     esac
+    more=0; [ "$SCENARIO" = ci-paged ] && more=1
+    printf '%s' "$rows" | python3 -c '
+import json, sys
+runs = []
+for line in sys.stdin.read().splitlines():
+    run, suite, app, status, conclusion, name = line.split(" ", 5)
+    runs.append({"id": int(run), "name": name, "status": status,
+                 "conclusion": None if conclusion == "-" else conclusion,
+                 "check_suite": {"id": int(suite)}, "app": {"id": int(app)},
+                 "output": {"text": "x" * 2000000}})
+print(json.dumps({"total_count": len(runs) + int(sys.argv[1]), "check_runs": runs}))' "$more"
+    ;;
+  "api repos/{owner}/{repo}/actions/runs?head_sha=$sha&per_page=100")
+    [ "$SCENARIO" = ci-workflows-unreadable ] && exit 1
+    total=4; [ "$SCENARIO" = ci-workflows-paged ] && total=5
+    printf '{"total_count":%s,"workflow_runs":[' "$total"
+    printf '{"check_suite_id":20,"workflow_id":70,"event":"pull_request"},{"check_suite_id":9,"workflow_id":70,"event":"pull_request"},'
+    printf '{"check_suite_id":8,"workflow_id":71,"event":"pull_request"},{"check_suite_id":7,"workflow_id":70,"event":"workflow_dispatch"}]}\n'
     ;;
   "api repos/{owner}/{repo}/commits/$sha/status")
     case "$*" in
@@ -534,8 +587,8 @@ EOF
   rc=0; "$me" --pr 12a >/dev/null 2>&1 || rc=$?
   [ "$rc" = 2 ] || { echo "self-test: --pr with a non-number should be a usage error (rc $rc)"; exit 1; }
 
-  # An earlier run of a check is superseded by its latest, in whichever order they are listed.
-  for SCENARIO in ci-superseded ci-superseded-first; do
+  # An older suite's run is superseded, whichever is listed first and though it was re-run since.
+  for SCENARIO in ci-superseded ci-superseded-first ci-superseded-rerun; do
     out="$("$me")" || { echo "self-test[$SCENARIO]: the report should exit 0:"; echo "$out"; exit 1; }
     printf '%s\n' "$out" | grep -q '^  verdict        ready' \
       || { echo "self-test[$SCENARIO]: a superseded failure should not hold the pull request:"; echo "$out"; exit 1; }
@@ -551,8 +604,17 @@ EOF
   assert_case ci-unrelated ci || failed=1
   assert_case ci-failed-later ci || failed=1
   assert_case ci-queued-later ci || failed=1
-  assert_case ci-other-failed ci || failed=1
+  assert_case ci-old-rerun ci || failed=1
+  assert_case ci-same-suite ci || failed=1
+  assert_case ci-other-check ci || failed=1
+  assert_case ci-other-workflow ci || failed=1
+  assert_case ci-other-event ci || failed=1
   assert_case ci-other-app ci || failed=1
+  assert_case ci-no-workflow ci || failed=1
+  assert_case ci-unreadable ci || failed=1
+  assert_case ci-garbled ci || failed=1
+  assert_case ci-workflows-unreadable ci || failed=1
+  assert_case ci-workflows-paged ci || failed=1
   assert_case threads conversations || failed=1
   assert_case threads-many conversations || failed=1
   assert_case decision changes || failed=1

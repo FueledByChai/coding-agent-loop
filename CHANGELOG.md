@@ -3,6 +3,22 @@
 What shipped, by release: the commits that carry a ticket id between two tags, with the
 ticket text read from Beads (scripts/release-notes.sh --archive).
 
+## v0.23.2 — 2026-12-30 (v0.23.1..HEAD)
+
+### gates (LK)
+
+- **LK-52x** pr-readiness's ci fact does not see a newer workflow run that has no check run yet — 2026-12-30 · efdcfb9 (pr-readiness fails a workflow run of the head that has not completed)
+
+### gates (LK): archived tickets
+
+#### LK-52x pr-readiness's ci fact does not see a newer workflow run that has no check run yet — 2026-12-30 · efdcfb9
+
+crit_ci lists the head's check runs and, since LK-g2l, its workflow runs. A newer workflow run that has produced no check run yet, held by a concurrency group or waiting for approval, is in the second list and not in the first, so an older suite's success still passes the fact. It did before LK-g2l too. Found by the independent review of PR #93, which did not hold it. The comment above crit_ci says the rule hides nothing, which is too strong for this case.
+
+Intent: a workflow run of the head, newer than the judged suite of the same workflow and event and not completed, fails the ci fact, naming the run's status.
+
+**Done when:** Done when scripts/pr-readiness.sh --self-test proves that a queued or waiting workflow run newer than a green suite of its workflow and event, with no check run of its own, fails ci alone, that one of another workflow with no check run is judged as the ticket's change states, and that a completed one changes nothing; the comment above crit_ci says what is covered. ./check.sh passes.
+
 ## v0.23.1 — 2026-12-29 (v0.23.0..HEAD)
 
 ### gates (LK)
